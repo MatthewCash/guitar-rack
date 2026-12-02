@@ -381,6 +381,8 @@ int main(int argc, char **argv) {
 
     gx_system::CmdlineOptions options;
     if (!preset_dir.empty()) {
+        // Guitarix concatenates the directory and the filename directly.
+        if (preset_dir.back() != '/') preset_dir += '/';
         options.set_preset_dir(preset_dir);
     }
     if (!plugin_dir.empty()) {
@@ -404,30 +406,37 @@ int main(int argc, char **argv) {
     settings.disable_autosave(true);
     settings.disable_save_on_exit(true);
 
-    gx_system::PresetFile *startup_preset = nullptr;
-    if (need_new_preset) {
-        settings.create_default_scratch_preset();
-    } else {
-        startup_preset = settings.banks.get_file(bank);
-        if (!startup_preset || !startup_preset->has_entry(preset)) {
-            std::cerr << "guitar-rack-dsp: bank '" << bank << "' or preset '"
-                      << preset << "' not found in '" << options.get_preset_dir()
-                      << "'\n";
-            return 1;
-        }
-    }
-
     if (!jack.gx_jack_connection(true, true, 0, options)) {
         std::cerr << "guitar-rack-dsp: can't connect to jack\n";
         return 1;
     }
-    if (startup_preset) {
-        settings.load_preset(startup_preset, preset);
+    auto *startup_preset = settings.banks.get_file(bank);
+    if (!startup_preset || !startup_preset->has_entry(preset)) {
+        std::cerr << "guitar-rack-dsp: preset '" << bank << '/' << preset
+                  << "' not found in '" << options.get_preset_dir()
+                  << "'; using Scratchpad/livebuffer1\n";
+        bank = "Scratchpad";
+        preset = "livebuffer1";
+        startup_preset = settings.banks.get_file(bank);
+        if (!startup_preset) {
+            std::cerr << "guitar-rack-dsp: could not open Guitarix scratchpad\n";
+            return 1;
+        }
+        if (!startup_preset->has_entry(preset)) {
+            settings.create_default_scratch_preset();
+        }
     }
+    settings.load_preset(startup_preset, preset);
 
     std::cerr << "guitar-rack-dsp: active, instance='" << instance
               << "' bank='" << bank << "' preset='" << preset << "'\n";
     std::cout << "guitar-rack-dsp-ready" << std::endl;
+    {
+        std::ostringstream out;
+        out << "{\"type\":\"status\",\"status\":\"online\",\"detail\":";
+        write_json_string(out, "Guitarix DSP: " + bank + "/" + preset);
+        std::cout << out.str() << '}' << std::endl;
+    }
 
     engine.tuner.used_for_display(true);
 
