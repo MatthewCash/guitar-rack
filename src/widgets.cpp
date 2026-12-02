@@ -5,12 +5,14 @@
 #include <QDial>
 #include <QFile>
 #include <QFrame>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLocalSocket>
+#include <QMenu>
 #include <QPalette>
 #include <QPainter>
 #include <QPen>
@@ -27,6 +29,7 @@
 #include <QWidget>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace {
 
@@ -256,6 +259,7 @@ public:
         // Channel Mixer's 92 px fader, turned sideways and scaled to 80%.
         masterSlider_->setFixedHeight(74);
         masterSlider_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        addMidiMenu(masterSlider_, {{QStringLiteral("kind"), QStringLiteral("master")}});
         connect(masterSlider_, &QSlider::valueChanged, this, [this](int position) {
             updateMasterMuteStyle(position == 0);
         });
@@ -332,6 +336,16 @@ public:
         addPreset(acousticPreset_, QStringLiteral("ACOUSTIC"), QStringLiteral("Acoustic"));
         addPreset(bassPreset_, QStringLiteral("BASS"), QStringLiteral("Rock Bass"));
         outer->addWidget(presetPanel);
+        midiNotice_ = new QPushButton;
+        midiNotice_->hide();
+        connect(midiNotice_, &QPushButton::clicked, this, [this] {
+            if (midiNotice_->property("learning").toBool()) {
+                send({{QStringLiteral("type"), QStringLiteral("cancel_midi_learn")}});
+            } else {
+                midiNotice_->hide();
+            }
+        });
+        outer->addWidget(midiNotice_);
 
         content_ = new QWidget;
         content_->setObjectName(QStringLiteral("content"));
@@ -373,6 +387,7 @@ public:
             send({{QStringLiteral("type"), QStringLiteral("get_state")}});
         });
         connect(&socket_, &QLocalSocket::disconnected, this, [this] {
+            midiNotice_->hide();
             if (engineDetail_) engineDetail_->setText(QStringLiteral("OFFLINE"));
             tuner_->setFrequency(0.0);
             tuner_->setToolTip(QStringLiteral("Audio engine offline"));
@@ -389,6 +404,60 @@ public:
     }
 
 private:
+    static QJsonObject midiParameter(const QString &id, const QJsonObject &parameter)
+    {
+        return {{QStringLiteral("kind"), QStringLiteral("parameter")},
+                {QStringLiteral("id"), id},
+                {QStringLiteral("symbol"), parameter.value(QStringLiteral("symbol"))}};
+    }
+
+    void addMidiMenu(QWidget *control, const QJsonObject &target)
+    {
+        control->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(control, &QWidget::customContextMenuRequested, this,
+                [this, control, target](const QPoint &point) {
+            // Use a popup rather than exec(): snapshots can replace the originating widget.
+            auto *popup = new QMenu(this);
+            QJsonObject assignment;
+            for (const auto &entry : midiBindings_) {
+                const auto binding = entry.toObject();
+                if (binding.value(QStringLiteral("target")).toObject() == target) {
+                    assignment = binding;
+                    break;
+                }
+            }
+            auto addLearn = [this, popup, target](const QString &label, const QString &command) {
+                connect(popup->addAction(label), &QAction::triggered, this, [this, target, command] {
+                    send({{QStringLiteral("type"), command}, {QStringLiteral("target"), target}});
+                });
+            };
+            // Older engines reject this command instead of silently learning an absolute binding.
+            addLearn(assignment.isEmpty() ? QStringLiteral("MIDI Learn (Relative Knob)")
+                                          : QStringLiteral("Replace MIDI Assignment (Relative Knob)"),
+                     QStringLiteral("learn_relative_midi"));
+            addLearn(assignment.isEmpty() ? QStringLiteral("MIDI Learn (Absolute Knob or Pedal)")
+                                          : QStringLiteral("Replace MIDI Assignment (Absolute Knob or Pedal)"),
+                     QStringLiteral("learn_midi"));
+            if (!assignment.isEmpty()) {
+                const QString mode = assignment.value(QStringLiteral("mode")).toString();
+                const QString modeLabel = mode == QStringLiteral("relative_from_absolute")
+                    ? QStringLiteral("Software Relative")
+                    : mode == QStringLiteral("relative")
+                        ? QStringLiteral("Hardware Relative") : QStringLiteral("Absolute");
+                auto *forget = popup->addAction(QStringLiteral("Remove MIDI assignment (%1, Ch %2, CC %3)")
+                    .arg(modeLabel)
+                    .arg(assignment.value(QStringLiteral("channel")).toInt())
+                    .arg(assignment.value(QStringLiteral("cc")).toInt()));
+                connect(forget, &QAction::triggered, this, [this, target] {
+                    send({{QStringLiteral("type"), QStringLiteral("forget_midi")},
+                          {QStringLiteral("target"), target}});
+                });
+            }
+            connect(popup, &QMenu::aboutToHide, popup, &QObject::deleteLater);
+            popup->popup(control->mapToGlobal(point));
+        });
+    }
+
     void showMasterValue(double db)
     {
         const QSignalBlocker blocker(masterSlider_);
@@ -455,6 +524,23 @@ private:
                 restyle(button);
             }
             rebuildRack(state.value(QStringLiteral("plugins")).toArray());
+        } else if (type == QStringLiteral("midi_settings")) {
+            midiBindings_ = message.value(QStringLiteral("bindings")).toArray();
+            const bool learning = message.value(QStringLiteral("learning")).isObject();
+            if (learning || midiNotice_->property("learning").toBool()) {
+                midiNotice_->setProperty("learning", learning);
+                midiNotice_->setText(QStringLiteral("Turn a connected MIDI knob now · Click to cancel"));
+                midiNotice_->setVisible(learning);
+            }
+        } else if (type == QStringLiteral("master_volume")) {
+            if (!masterSlider_->isSliderDown() && !masterCommit_->isActive()) {
+                showMasterValue(message.value(QStringLiteral("value")).toDouble());
+            }
+        } else if (type == QStringLiteral("parameter_value")) {
+            const auto key = qMakePair(message.value(QStringLiteral("id")).toString(),
+                                       message.value(QStringLiteral("index")).toInt());
+            const auto updates = parameterUpdates_.values(key);
+            for (const auto &update : updates) update(message.value(QStringLiteral("value")).toDouble());
         } else if (type == QStringLiteral("tuner")) {
             tuner_->setFrequency(message.value(QStringLiteral("frequency")).toDouble());
         } else if (type == QStringLiteral("status")) {
@@ -463,6 +549,15 @@ private:
             tuner_->setToolTip(detail);
         } else if (type == QStringLiteral("error")) {
             const QString error = message.value(QStringLiteral("message")).toString();
+            if (error.startsWith(QStringLiteral("unknown variant `learn_relative_midi`"))) {
+                midiNotice_->setProperty("learning", false);
+                midiNotice_->setText(QStringLiteral("Restart the Guitar Rack engine to use relative MIDI · Click to dismiss"));
+                midiNotice_->show();
+            } else if (error.startsWith(QStringLiteral("MIDI Learn"))) {
+                midiNotice_->setProperty("learning", false);
+                midiNotice_->setText(error);
+                midiNotice_->show();
+            }
             if (engineDetail_) engineDetail_->setText(error);
             tuner_->setToolTip(error);
         }
@@ -485,6 +580,7 @@ private:
 
     void clearRack()
     {
+        parameterUpdates_.clear();
         while (rackLayout_->count() > 1) {
             auto *item = rackLayout_->takeAt(0);
             delete item->widget();
@@ -543,6 +639,8 @@ private:
             bypass->setFixedSize(38, 22);
             bypass->setToolTip(QStringLiteral("Enable or bypass effect"));
             bypass->setProperty("active", !bypassed);
+            addMidiMenu(bypass, {{QStringLiteral("kind"), QStringLiteral("bypass")},
+                                 {QStringLiteral("id"), id}});
             connect(bypass, &QPushButton::clicked, this, [this, id, bypassed] {
                 send({{QStringLiteral("type"), QStringLiteral("set_bypass")},
                       {QStringLiteral("id"), id}, {QStringLiteral("bypassed"), !bypassed}});
@@ -620,6 +718,15 @@ private:
             toggle->setText(toggle->isChecked() ? QStringLiteral("ON") : QStringLiteral("OFF"));
             toggle->setProperty("active", toggle->isChecked());
             toggle->setFixedSize(50, 27);
+            addMidiMenu(toggle, midiParameter(id, parameter));
+            parameterUpdates_.insert({id, parameterIndex}, [this, toggle, minimum, maximum](double value) {
+                const QSignalBlocker blocker(toggle);
+                const bool checked = value > (minimum + maximum) / 2.0;
+                toggle->setChecked(checked);
+                toggle->setText(checked ? QStringLiteral("ON") : QStringLiteral("OFF"));
+                toggle->setProperty("active", checked);
+                restyle(toggle);
+            });
             connect(toggle, &QPushButton::toggled, this,
                     [this, toggle, id, parameterIndex, minimum, maximum](bool checked) {
                 toggle->setText(checked ? QStringLiteral("ON") : QStringLiteral("OFF"));
@@ -639,6 +746,13 @@ private:
                 number->setText(QString::number(minimum + width * position / 1000.0, 'g', 4));
             });
             auto *commit = new QTimer(dial);
+            addMidiMenu(dial, midiParameter(id, parameter));
+            parameterUpdates_.insert({id, parameterIndex}, [dial, number, commit, minimum, width](double value) {
+                if (dial->isSliderDown() || commit->isActive()) return;
+                const QSignalBlocker blocker(dial);
+                dial->setValue(width > 0.0 ? std::lround((value - minimum) * 1000.0 / width) : 0);
+                number->setText(QString::number(value, 'g', 4));
+            });
             commit->setSingleShot(true);
             commit->setInterval(35);
             connect(dial, &QDial::valueChanged, commit, qOverload<>(&QTimer::start));
@@ -655,6 +769,7 @@ private:
     QWidget *selectorControl(const QJsonObject &parameter, const QString &id,
                              const QStringList &options, int width = 100)
     {
+        if (parameter.isEmpty()) return new QWidget;
         auto *control = new QWidget;
         control->setObjectName(QStringLiteral("parameterControl"));
         control->setFixedWidth(width);
@@ -668,6 +783,11 @@ private:
         selector->setCurrentIndex(parameter.value(QStringLiteral("value")).toInt());
         selector->setFixedHeight(28);
         const int index = parameter.value(QStringLiteral("index")).toInt();
+        addMidiMenu(selector, midiParameter(id, parameter));
+        parameterUpdates_.insert({id, index}, [selector](double value) {
+            const QSignalBlocker blocker(selector);
+            selector->setCurrentIndex(std::lround(value));
+        });
         connect(selector, &QComboBox::currentIndexChanged, this,
                 [this, id, index](int value) { sendParameter(id, index, value); });
         layout->addWidget(label);
@@ -677,6 +797,7 @@ private:
 
     QWidget *verticalControl(const QJsonObject &parameter, const QString &id, const QString &name)
     {
+        if (parameter.isEmpty()) return new QWidget;
         const int parameterIndex = parameter.value(QStringLiteral("index")).toInt();
         const double minimum = parameter.value(QStringLiteral("minimum")).toDouble();
         const double maximum = parameter.value(QStringLiteral("maximum")).toDouble();
@@ -701,6 +822,13 @@ private:
             number->setText(QString::number(minimum + width * position / 1000.0, 'g', 3));
         });
         auto *commit = new QTimer(slider);
+        addMidiMenu(slider, midiParameter(id, parameter));
+        parameterUpdates_.insert({id, parameterIndex}, [slider, number, commit, minimum, width](double value) {
+            if (slider->isSliderDown() || commit->isActive()) return;
+            const QSignalBlocker blocker(slider);
+            slider->setValue(width > 0.0 ? std::lround((value - minimum) * 1000.0 / width) : 0);
+            number->setText(QString::number(value, 'g', 3));
+        });
         commit->setSingleShot(true);
         commit->setInterval(35);
         connect(slider, &QSlider::valueChanged, commit, qOverload<>(&QTimer::start));
@@ -1017,6 +1145,9 @@ private:
     QLabel *engineDetail_{};
     QSlider *masterSlider_{};
     QTimer *masterCommit_{};
+    QPushButton *midiNotice_{};
+    QJsonArray midiBindings_;
+    QMultiHash<QPair<QString, int>, std::function<void(double)>> parameterUpdates_;
     QPushButton *electricPreset_{};
     QPushButton *acousticPreset_{};
     QPushButton *bassPreset_{};

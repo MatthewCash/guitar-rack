@@ -59,8 +59,11 @@
  }
 --- a/trunk/src/headers/gx_jack.h
 +++ b/trunk/src/headers/gx_jack.h
-@@ -255,2 +255,5 @@
+@@ -255,2 +255,8 @@
      void*               get_midi_buffer(jack_nframes_t nframes);
++    // Optional realtime observer, configured before activating JACK.
++    void (*midi_input_observer)(void*, void*) = nullptr;
++    void *midi_input_observer_data = nullptr;
 +    // Optional input conditioning into the existing mono output buffer.
 +    void (*audio_input_filter)(const float*, float*, jack_nframes_t, jack_nframes_t, void*) = nullptr;
 +    void *audio_input_filter_data = nullptr;
@@ -78,6 +81,20 @@
 +        input = obuf;
 +    }
 +    self.engine.mono_chain.process(nframes, input, obuf);
+@@ -848,6 +850,9 @@
+         // midi input processing
+-	if (self.ports.midi_input.port) {
+-	    self.engine.controller_map.compute_midi_in(
+-		jack_port_get_buffer(self.ports.midi_input.port, nframes), arg);
+-	}
++    if (self.ports.midi_input.port) {
++        void *midi = jack_port_get_buffer(self.ports.midi_input.port, nframes);
++        if (self.midi_input_observer) {
++            self.midi_input_observer(midi, self.midi_input_observer_data);
++        }
++        self.engine.controller_map.compute_midi_in(midi, arg);
++    }
+         // jack transport support
 --- a/trunk/src/gx_head/engine/gx_engine_audio.cpp
 +++ b/trunk/src/gx_head/engine/gx_engine_audio.cpp
 @@ -315 +315 @@

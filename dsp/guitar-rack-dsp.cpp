@@ -19,6 +19,8 @@
 #include <glibmm/main.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -72,6 +74,48 @@ public:
                                        : std::max(0.0f, gate.gain - gate.release_step);
             output[i] = sample * gate.gain;
         }
+    }
+};
+
+// JACK produces events; the GLib thread drains them and writes to stdout.
+class MidiInput {
+    struct Event { unsigned channel, cc, value; };
+    std::array<Event, 256> events{};
+    std::atomic<unsigned> head{0}, tail{0};
+    static_assert(ATOMIC_INT_LOCK_FREE == 2, "MIDI queue must be realtime safe");
+
+public:
+    static void capture(void* buffer, void* data) {
+        auto& input = *static_cast<MidiInput*>(data);
+        const auto count = jack_midi_get_event_count(buffer);
+        for (jack_nframes_t i = 0; i < count; ++i) {
+            jack_midi_event_t event;
+            if (jack_midi_event_get(&event, buffer, i) != 0 || event.size != 3
+                || (event.buffer[0] & 0xf0) != 0xb0) continue;
+            const unsigned cc = event.buffer[1];
+            const unsigned value = event.buffer[2];
+            // Leave bank select and channel-mode messages to Guitarix.
+            if (cc == 0 || cc == 32 || cc >= 120 || value > 127) continue;
+            const auto head = input.head.load(std::memory_order_relaxed);
+            const unsigned next = (head + 1) % input.events.size();
+            if (next == input.tail.load(std::memory_order_acquire)) break;
+            input.events[head] = {1u + (event.buffer[0] & 0x0fu), cc, value};
+            input.head.store(next, std::memory_order_release);
+        }
+    }
+
+    void publish() {
+        auto pos = tail.load(std::memory_order_relaxed);
+        const auto end = head.load(std::memory_order_acquire);
+        if (pos == end) return;
+        while (pos != end) {
+            const auto event = events[pos];
+            pos = (pos + 1) % events.size();
+            tail.store(pos, std::memory_order_release);
+            std::cout << "{\"type\":\"midi_cc\",\"channel\":" << event.channel
+                      << ",\"cc\":" << event.cc << ",\"value\":" << event.value << "}\n";
+        }
+        std::cout.flush();
     }
 };
 
@@ -304,15 +348,26 @@ void handle_command(const std::string& line, gx_engine::GxEngine& engine,
     }
     if (type == "set_master_volume") {
         bool valid = false;
-        const double value = number_field(line, "value", valid);
+        double value = number_field(line, "value", valid);
         if (!valid || !parameters.hasId("amp.out_master")) {
             send_error("invalid master volume");
             return;
         }
         auto& master = parameters["amp.out_master"].getFloat();
+        if (bool_field(line, "relative", valid)) {
+            const double current_db = master.get_value();
+            const double current = current_db <= -200.0 ? 0.0 : std::pow(10.0, current_db / 60.0);
+            const double next = std::clamp(current + std::clamp(value, -127.0, 127.0) * 0.01,
+                                           0.0, std::pow(10.0, 4.0 / 60.0));
+            value = next <= 0.0005 ? -200.0 : 60.0 * std::log10(next);
+        }
         if (master.get_value() != static_cast<float>(value)) {
             master.set(std::clamp(value, -200.0, 4.0));
             save_master(master.get_value());
+        }
+        if (bool_field(line, "report", valid)) {
+            std::cout << "{\"type\":\"master_volume\",\"value\":" << master.get_value()
+                      << '}' << std::endl;
         }
         return;
     }
@@ -347,6 +402,7 @@ void handle_command(const std::string& line, gx_engine::GxEngine& engine,
             send_error("invalid bypass value");
             return;
         }
+        if (plugin->get_on_off() == !bypassed) return;
         plugin->set_on_off(!bypassed);
         mark_dirty();
         send_snapshot(engine, settings, bank, preset);
@@ -356,7 +412,7 @@ void handle_command(const std::string& line, gx_engine::GxEngine& engine,
         bool index_valid = false;
         bool value_valid = false;
         const double index_value = number_field(line, "index", index_valid);
-        const double value = number_field(line, "value", value_valid);
+        double value = number_field(line, "value", value_valid);
         const auto controls = module_parameters(parameters, plugin);
         const std::size_t index = index_value < 0 ? controls.size()
             : static_cast<std::size_t>(index_value);
@@ -365,6 +421,20 @@ void handle_command(const std::string& line, gx_engine::GxEngine& engine,
             return;
         }
         gx_engine::Parameter* parameter = controls[index];
+        const double previous = parameter_value(parameter);
+        if (bool_field(line, "relative", value_valid)) {
+            const double direction = value < 0.0 ? -1.0 : 1.0;
+            if (parameter->isBool()) {
+                value = direction > 0.0 ? 1.0 : 0.0;
+            } else {
+                const double min = parameter->hasRange() ? parameter->getLowerAsFloat() : 0.0;
+                const double max = parameter->hasRange() ? parameter->getUpperAsFloat() : 1.0;
+                const double step = std::max({(max - min) / 100.0,
+                                              double(parameter->getStepAsFloat()),
+                                              parameter->isInt() ? 1.0 : 0.0});
+                value = std::clamp(previous + std::clamp(value, -127.0, 127.0) * step, min, max);
+            }
+        }
         if (parameter->isFloat()) {
             parameter->getFloat().set(value);
         } else if (parameter->isInt()) {
@@ -372,7 +442,15 @@ void handle_command(const std::string& line, gx_engine::GxEngine& engine,
         } else {
             parameter->getBool().set(value >= 0.5);
         }
-        mark_dirty();
+        const double actual = parameter_value(parameter);
+        if (actual != previous) mark_dirty();
+        if (bool_field(line, "report", value_valid)) {
+            std::ostringstream out;
+            out << "{\"type\":\"parameter_value\",\"id\":";
+            write_json_string(out, module_id);
+            out << ",\"index\":" << index << ",\"value\":" << actual << '}';
+            std::cout << out.str() << std::endl;
+        }
         return;
     }
     send_error("unsupported command: " + type);
@@ -444,6 +522,7 @@ int main(int argc, char **argv) {
 
     gx_engine::GxEngine engine(options.get_plugin_dir(),
                                gx_engine::get_group_table(), options);
+    MidiInput midi_input;
     InputGate input_gate;
     gx_jack::GxJack jack(engine);
     const char* gate_setting = std::getenv("GUITAR_RACK_INPUT_GATE");
@@ -451,6 +530,8 @@ int main(int argc, char **argv) {
         jack.audio_input_filter = InputGate::process;
         jack.audio_input_filter_data = &input_gate;
     }
+    jack.midi_input_observer = MidiInput::capture;
+    jack.midi_input_observer_data = &midi_input;
     engine.oscilloscope.set_jack(jack);
     gx_preset::GxSettings settings(
         options, jack, engine.stereo_convolver, gx_engine::midi_std_ctr,
@@ -540,7 +621,6 @@ int main(int argc, char **argv) {
             return false;
         }, 500);
     };
-
     sigc::connection master_save_timer;
     auto write_master = [&](float db) {
         char value[G_ASCII_DTOSTR_BUF_SIZE];
@@ -584,6 +664,24 @@ int main(int argc, char **argv) {
     }).detach();
 
     send_snapshot(engine, settings, bank, preset);
+    auto midi_connection = Glib::signal_timeout().connect([&]() {
+        midi_input.publish();
+        return true;
+    }, 16);
+    sigc::connection midi_reconnect;
+    if (const char* source = std::getenv("GUITAR_RACK_MIDI_SOURCE"); source && *source) {
+        const auto connect_midi = [&jack, source]() {
+            auto* destination = jack.ports.midi_input.port;
+            if (!jack.is_jack_exit() && jack.client && destination
+                && jack_port_by_name(jack.client, source)
+                && !jack_port_connected_to(destination, source)) {
+                jack_connect(jack.client, source, jack_port_name(destination));
+            }
+            return true;
+        };
+        connect_midi();
+        midi_reconnect = Glib::signal_timeout().connect(connect_midi, 500);
+    }
     float last_tuner_frequency = -1.0f;
     const auto tuner_connection = Glib::signal_timeout().connect([&]() {
         const float frequency = engine.tuner.get_freq();
@@ -598,6 +696,8 @@ int main(int argc, char **argv) {
     Glib::RefPtr<Glib::MainLoop> loop = Glib::MainLoop::create();
     jack.shutdown.connect(sigc::mem_fun(loop.operator->(), &Glib::MainLoop::quit));
     loop->run();
+    midi_reconnect.disconnect();
+    midi_connection.disconnect();
     if (master_save_timer.connected()) {
         master_save_timer.disconnect();
         write_master(master.get_value());
