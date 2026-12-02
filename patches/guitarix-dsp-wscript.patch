@@ -57,3 +57,29 @@
 +	reg.registerFloatVar("amp.out_master",N_("Level"),"S",N_("Overall Rack output Volume"),&fVslider0, 0.0, -2e+02, 4.0, 0.001, 0);
 +	return 0;
  }
+--- a/trunk/src/headers/gx_jack.h
++++ b/trunk/src/headers/gx_jack.h
+@@ -255,2 +255,5 @@
+     void*               get_midi_buffer(jack_nframes_t nframes);
++    // Optional input conditioning into the existing mono output buffer.
++    void (*audio_input_filter)(const float*, float*, jack_nframes_t, jack_nframes_t, void*) = nullptr;
++    void *audio_input_filter_data = nullptr;
+     bool                send_midi_cc(int cc_num, int pgm_num, int bgn, int num);
+--- a/trunk/src/gx_head/engine/gx_jack.cpp
++++ b/trunk/src/gx_head/engine/gx_jack.cpp
+@@ -839,4 +839,6 @@
+-	self.engine.mono_chain.process(
+-	    nframes,
+-	    get_float_buf(self.ports.input.port, nframes),
+-	    obuf);
++    float *input = get_float_buf(self.ports.input.port, nframes);
++    if (self.audio_input_filter) {
++        self.audio_input_filter(input, obuf, nframes, self.jack_sr, self.audio_input_filter_data);
++        input = obuf;
++    }
++    self.engine.mono_chain.process(nframes, input, obuf);
+--- a/trunk/src/gx_head/engine/gx_engine_audio.cpp
++++ b/trunk/src/gx_head/engine/gx_engine_audio.cpp
+@@ -315 +315 @@
+-    memcpy(output, input, count*sizeof(float));
++    if (input != output) memcpy(output, input, count*sizeof(float));

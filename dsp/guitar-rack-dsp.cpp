@@ -38,6 +38,43 @@
 
 namespace {
 
+// Input-only gate: the downstream amp and reverb can still decay naturally.
+class InputGate {
+    static constexpr float open_power = 3.16227766e-7f; // -65 dBFS RMS
+    static constexpr float close_power = 1.58489319e-7f; // -68 dBFS RMS
+    jack_nframes_t sample_rate = 0;
+    float detector_step = 0.0f, attack_step = 0.0f, release_step = 0.0f;
+    float power = 0.0f, gain = 0.0f;
+    jack_nframes_t hold_frames = 0, remaining = 0;
+
+public:
+    static void process(const float* input, float* output, jack_nframes_t count,
+                        jack_nframes_t rate, void* data) {
+        auto& gate = *static_cast<InputGate*>(data);
+        if (rate != gate.sample_rate && rate != 0) {
+            gate.sample_rate = rate;
+            gate.detector_step = -std::expm1(-1.0 / (0.003 * rate));
+            gate.attack_step = 1.0 / (0.002 * rate);
+            gate.release_step = 1.0 / (0.150 * rate);
+            gate.hold_frames = std::max<jack_nframes_t>(1, rate / 40); // 25 ms
+            gate.remaining = 0;
+        }
+        for (jack_nframes_t i = 0; i < count; ++i) {
+            const float sample = input[i];
+            gate.power += gate.detector_step * (sample * sample - gate.power);
+            if (gate.power < 1e-20f) gate.power = 0.0f;
+            if (gate.power >= (gate.remaining ? close_power : open_power)) {
+                gate.remaining = gate.hold_frames;
+            } else if (gate.remaining) {
+                --gate.remaining;
+            }
+            gate.gain = gate.remaining ? std::min(1.0f, gate.gain + gate.attack_step)
+                                       : std::max(0.0f, gate.gain - gate.release_step);
+            output[i] = sample * gate.gain;
+        }
+    }
+};
+
 void write_json_string(std::ostream& out, const std::string& value) {
     out << '"';
     for (unsigned char c : value) {
@@ -407,7 +444,13 @@ int main(int argc, char **argv) {
 
     gx_engine::GxEngine engine(options.get_plugin_dir(),
                                gx_engine::get_group_table(), options);
+    InputGate input_gate;
     gx_jack::GxJack jack(engine);
+    const char* gate_setting = std::getenv("GUITAR_RACK_INPUT_GATE");
+    if (!gate_setting || std::strcmp(gate_setting, "0") != 0) {
+        jack.audio_input_filter = InputGate::process;
+        jack.audio_input_filter_data = &input_gate;
+    }
     engine.oscilloscope.set_jack(jack);
     gx_preset::GxSettings settings(
         options, jack, engine.stereo_convolver, gx_engine::midi_std_ctr,

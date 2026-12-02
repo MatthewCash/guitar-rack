@@ -8,6 +8,8 @@ Electric, Acoustic, and Bass use Guitarix’s **Volume** effect for per-preset g
 
 To add missing Volume effects to an existing bank, stop the engine and run `python3 presets/add-volume-effects.py "/path/to/my stuff.gx"`. The script backs up the bank and leaves existing enabled Volume effects unchanged.
 
+The rack input has a **−65 dBFS RMS noise gate** with a 2 ms attack, 25 ms hold, and 150 ms release. It runs before the amp and effects so closing it doesn't cut off reverb already ringing. Set `GUITAR_RACK_INPUT_GATE=0` when launching the engine to bypass the gate for comparison.
+
 ## Development
 
 ```sh
