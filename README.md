@@ -2,6 +2,12 @@
 
 Guitar Rack runs the Guitarix DSP engine as a supervised child process on PipeWire. The supervisor and Qt status interface stay available while the DSP process restarts after an audio-server or engine failure.
 
+The master slider is shared across Electric, Acoustic, and Bass. Its level is saved separately from the presets. It uses the same cubic gain curve as PulseAudio and PipeWire-Pulse: 0% mutes, 50% is −18.1 dB, and 100% is unity gain. The slider extends to +4 dB for boost.
+
+Electric, Acoustic, and Bass use Guitarix’s **Volume** effect for per-preset gain. It sits at the end of each mono chain, before stereo effects, and is saved with the preset independently of Master.
+
+To add missing Volume effects to an existing bank, stop the engine and run `python3 presets/add-volume-effects.py "/path/to/my stuff.gx"`. The script backs up the bank and leaves existing enabled Volume effects unchanged.
+
 ## Development
 
 ```sh

@@ -14,10 +14,12 @@
 #include <QPalette>
 #include <QPainter>
 #include <QPen>
+#include <QProxyStyle>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QStandardPaths>
 #include <QTimer>
@@ -30,6 +32,41 @@ namespace {
 
 constexpr int kBooleanHint = 0x001;
 constexpr int kControlsPerRow = 7;
+constexpr int kRackSpacing = 9;
+constexpr int kMasterUnity = 1000;
+constexpr int kMasterMaximum = 1166; // +4 dB, rounded to the nearest slider tick
+constexpr double kMasterMaximumDb = 4.0;
+constexpr double kMasterMuteDb = -200.0; // Reserved by the Guitarix output stage
+
+double masterDbFromPosition(int position)
+{
+    // Pulse software volume uses amplitude = (position / unity)^3.
+    return position == 0 ? kMasterMuteDb
+                         : std::min(kMasterMaximumDb, 60.0 * std::log10(
+                               static_cast<double>(position) / kMasterUnity));
+}
+
+int masterPositionFromDb(double db)
+{
+    if (db <= kMasterMuteDb) {
+        return 0;
+    }
+    const double position = kMasterUnity * std::pow(10.0, std::min(db, kMasterMaximumDb) / 60.0);
+    return std::max(1L, std::lround(position));
+}
+
+class RackStyle final : public QProxyStyle {
+public:
+    int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget,
+                  QStyleHintReturn *result) const override
+    {
+        if (hint == SH_Slider_AbsoluteSetButtons && widget
+            && widget->objectName() == QStringLiteral("masterSlider")) {
+            return Qt::LeftButton;
+        }
+        return QProxyStyle::styleHint(hint, option, widget, result);
+    }
+};
 
 class ParameterDial final : public QDial {
 public:
@@ -196,7 +233,7 @@ public:
 
         auto *outer = new QVBoxLayout(this);
         outer->setContentsMargins(0, 0, 0, 0);
-        outer->setSpacing(9);
+        outer->setSpacing(kRackSpacing);
 
         auto *header = new QFrame;
         header->setObjectName(QStringLiteral("header"));
@@ -208,47 +245,36 @@ public:
         tuner_ = new TunerDisplay;
         headerLayout->addWidget(tuner_, 1);
 
-        auto *masterControl = new QWidget;
-        masterControl->setObjectName(QStringLiteral("masterControl"));
-        auto *masterLayout = new QVBoxLayout(masterControl);
-        masterLayout->setContentsMargins(6, 2, 6, 2);
-        masterLayout->setSpacing(2);
-        auto *masterHeading = new QHBoxLayout;
-        masterHeading->setSpacing(5);
-        auto *masterLabel = new QLabel(QStringLiteral("MASTER"));
-        status_ = new QLabel(QStringLiteral("STARTING"));
-        status_->setObjectName(QStringLiteral("status"));
-        status_->setAlignment(Qt::AlignCenter);
-        masterValue_ = new QLabel(QStringLiteral("0.0 DB"));
-        masterValue_->setObjectName(QStringLiteral("value"));
-        masterValue_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        masterHeading->addWidget(masterLabel);
-        masterHeading->addStretch();
-        masterHeading->addWidget(status_);
-        masterHeading->addStretch();
-        masterHeading->addWidget(masterValue_);
         masterSlider_ = new QSlider(Qt::Horizontal);
         masterSlider_->setObjectName(QStringLiteral("masterSlider"));
-        masterSlider_->setRange(0, 1000);
-        masterSlider_->setValue(std::lround(50.0 / 54.0 * 1000.0));
-        masterSlider_->setFixedHeight(25);
+        masterSlider_->setRange(0, kMasterMaximum);
+        masterSlider_->setValue(kMasterUnity);
+        masterSlider_->setSingleStep(kMasterUnity / 100);
+        masterSlider_->setPageStep(kMasterUnity / 20);
+        masterSlider_->setAccessibleName(QStringLiteral("Master volume"));
+        masterSlider_->setToolTip(QStringLiteral("Master volume"));
+        // Channel Mixer's 92 px fader, turned sideways and scaled to 80%.
+        masterSlider_->setFixedHeight(74);
+        masterSlider_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         connect(masterSlider_, &QSlider::valueChanged, this, [this](int position) {
-            const double value = -50.0 + 54.0 * position / 1000.0;
-            masterValue_->setText(QStringLiteral("%1 DB").arg(value, 0, 'f', 1));
+            updateMasterMuteStyle(position == 0);
         });
-        auto *masterCommit = new QTimer(masterSlider_);
-        masterCommit->setSingleShot(true);
-        masterCommit->setInterval(35);
-        connect(masterSlider_, &QSlider::valueChanged, masterCommit,
+        masterCommit_ = new QTimer(masterSlider_);
+        masterCommit_->setSingleShot(true);
+        masterCommit_->setInterval(35);
+        connect(masterSlider_, &QSlider::valueChanged, masterCommit_,
                 qOverload<>(&QTimer::start));
-        connect(masterCommit, &QTimer::timeout, this, [this] {
-            const double value = -50.0 + 54.0 * masterSlider_->value() / 1000.0;
+        connect(masterCommit_, &QTimer::timeout, this, [this] {
+            const double value = masterDbFromPosition(masterSlider_->value());
             send({{QStringLiteral("type"), QStringLiteral("set_master_volume")},
                   {QStringLiteral("value"), value}});
         });
-        masterLayout->addLayout(masterHeading);
-        masterLayout->addWidget(masterSlider_);
-        headerLayout->addWidget(masterControl, 1);
+        auto *masterPane = new QWidget;
+        masterPane->setMinimumWidth(tuner_->minimumWidth());
+        auto *masterLayout = new QHBoxLayout(masterPane);
+        masterLayout->setContentsMargins(24, 0, 24, 0);
+        masterLayout->addWidget(masterSlider_, 1, Qt::AlignVCenter);
+        headerLayout->addWidget(masterPane, 1);
 
         catalog_ = new QComboBox;
         catalog_->setMinimumWidth(145);
@@ -288,8 +314,8 @@ public:
         presetPanel->setObjectName(QStringLiteral("presetPanel"));
         presetPanel->setAttribute(Qt::WA_StyledBackground);
         auto *presetLayout = new QHBoxLayout(presetPanel);
-        presetLayout->setContentsMargins(8, 4, 8, 4);
-        presetLayout->setSpacing(5);
+        presetLayout->setContentsMargins(0, 0, 0, 0);
+        presetLayout->setSpacing(kRackSpacing);
         auto addPreset = [this, presetLayout](QPushButton *&button, const QString &label,
                                               const QString &preset) {
             button = new QPushButton(label);
@@ -311,7 +337,7 @@ public:
         content_->setObjectName(QStringLiteral("content"));
         rackLayout_ = new QVBoxLayout(content_);
         rackLayout_->setContentsMargins(0, 0, 0, 0);
-        rackLayout_->setSpacing(9);
+        rackLayout_->setSpacing(kRackSpacing);
         auto *enginePanel = new QFrame;
         enginePanel->setObjectName(QStringLiteral("plugin"));
         enginePanel->setAttribute(Qt::WA_StyledBackground);
@@ -342,13 +368,11 @@ public:
 
         connect(&socket_, &QLocalSocket::readyRead, this, [this] { readMessages(); });
         connect(&socket_, &QLocalSocket::connected, this, [this] {
-            status_->setText(QStringLiteral("CONNECTING"));
             if (engineDetail_) engineDetail_->setText(QStringLiteral("CONNECTING"));
             tuner_->setToolTip(QStringLiteral("Connecting to audio engine"));
             send({{QStringLiteral("type"), QStringLiteral("get_state")}});
         });
         connect(&socket_, &QLocalSocket::disconnected, this, [this] {
-            status_->setText(QStringLiteral("OFFLINE"));
             if (engineDetail_) engineDetail_->setText(QStringLiteral("OFFLINE"));
             tuner_->setFrequency(0.0);
             tuner_->setToolTip(QStringLiteral("Audio engine offline"));
@@ -365,6 +389,20 @@ public:
     }
 
 private:
+    void showMasterValue(double db)
+    {
+        const QSignalBlocker blocker(masterSlider_);
+        masterSlider_->setValue(masterPositionFromDb(db));
+        updateMasterMuteStyle(masterSlider_->value() == 0);
+    }
+
+    void updateMasterMuteStyle(bool muted)
+    {
+        if (masterSlider_->property("muted").toBool() == muted) return;
+        masterSlider_->setProperty("muted", muted);
+        restyle(masterSlider_);
+    }
+
     static void restyle(QWidget *widget)
     {
         widget->style()->unpolish(widget);
@@ -403,11 +441,9 @@ private:
             tuner_->setToolTip(QStringLiteral("Input tuner, A4 = 440 Hz"));
             rebuildCatalog(message.value(QStringLiteral("catalog")).toArray());
             const auto state = message.value(QStringLiteral("state")).toObject();
-            const double masterVolume = state.value(QStringLiteral("master_volume_db")).toDouble();
-            masterSlider_->blockSignals(true);
-            masterSlider_->setValue(std::lround((masterVolume + 50.0) / 54.0 * 1000.0));
-            masterSlider_->blockSignals(false);
-            masterValue_->setText(QStringLiteral("%1 DB").arg(masterVolume, 0, 'f', 1));
+            if (!masterSlider_->isSliderDown() && !masterCommit_->isActive()) {
+                showMasterValue(state.value(QStringLiteral("master_volume_db")).toDouble());
+            }
             const QString preset = state.value(QStringLiteral("preset")).toString();
             const QList<QPair<QPushButton *, QString>> presetButtons = {
                 {electricPreset_, QStringLiteral("my stuff/main")},
@@ -422,14 +458,11 @@ private:
         } else if (type == QStringLiteral("tuner")) {
             tuner_->setFrequency(message.value(QStringLiteral("frequency")).toDouble());
         } else if (type == QStringLiteral("status")) {
-            const QString state = message.value(QStringLiteral("status")).toString();
             const QString detail = message.value(QStringLiteral("detail")).toString();
-            status_->setText(state.toUpper());
             if (engineDetail_) engineDetail_->setText(detail);
             tuner_->setToolTip(detail);
         } else if (type == QStringLiteral("error")) {
             const QString error = message.value(QStringLiteral("message")).toString();
-            status_->setText(QStringLiteral("ERROR"));
             if (engineDetail_) engineDetail_->setText(error);
             tuner_->setToolTip(error);
         }
@@ -981,10 +1014,9 @@ private:
     QTimer reconnect_;
     QByteArray buffer_;
     TunerDisplay *tuner_{};
-    QLabel *status_{};
     QLabel *engineDetail_{};
     QSlider *masterSlider_{};
-    QLabel *masterValue_{};
+    QTimer *masterCommit_{};
     QPushButton *electricPreset_{};
     QPushButton *acousticPreset_{};
     QPushButton *bassPreset_{};
@@ -1004,6 +1036,7 @@ int run_guitar_rack(const std::string &socket_path)
     QApplication application(argc, argv);
     application.setApplicationName(QStringLiteral("guitar-rack"));
     application.setDesktopFileName(QStringLiteral("guitar-rack"));
+    application.setStyle(new RackStyle);
 
     QSettings kdeGlobals(
         QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
@@ -1074,28 +1107,38 @@ int run_guitar_rack(const std::string &socket_path)
         QComboBox QAbstractItemView { background: rgb(20,20,20); selection-background-color: __HIGHLIGHT__; }
         QSlider { background: transparent; }
         QSlider#masterSlider::groove:horizontal {
-            height: 10px;
-            border-radius: 5px;
-            background: rgba(8,8,8,170);
-            border: 1px solid rgba(255,255,255,48);
+            height: 14px;
+            border-radius: 7px;
+            background: rgba(8, 8, 8, 170);
+            border: 1px solid rgba(255, 255, 255, 48);
         }
         QSlider#masterSlider::sub-page:horizontal {
-            border-radius: 5px;
-            background: __HIGHLIGHT__;
+            height: 14px;
+            border-radius: 7px;
+            background: palette(highlight);
         }
         QSlider#masterSlider::add-page:horizontal {
-            border-radius: 5px;
-            background: rgba(5,5,5,165);
+            height: 14px;
+            border-radius: 7px;
+            background: rgba(5, 5, 5, 165);
         }
         QSlider#masterSlider::handle:horizontal {
-            width: 15px;
-            margin: -6px 0;
-            border-radius: 2px;
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 rgba(25,25,25,245),
-                stop:0.5 rgba(100,100,100,250),
-                stop:1 rgba(25,25,25,245));
-            border: 1px solid rgba(0,0,0,210);
+            width: 22px;
+            height: 51px;
+            margin: -18px 0;
+            border-radius: 0px;
+            background: qlineargradient(x1:1, y1:0, x2:0, y2:0,
+                stop:0 rgba(92, 92, 92, 245),
+                stop:0.45 rgba(36, 36, 36, 245),
+                stop:1 rgba(8, 8, 8, 235));
+            border: 1px solid rgba(0, 0, 0, 210);
+        }
+        QSlider#masterSlider[muted="true"]::handle:horizontal {
+            background: qlineargradient(x1:1, y1:0, x2:0, y2:0,
+                stop:0 rgba(58, 58, 58, 235),
+                stop:0.45 rgba(24, 24, 24, 240),
+                stop:1 rgba(4, 4, 4, 235));
+            border-color: rgba(0, 0, 0, 220);
         }
         QSlider::groove:vertical {
             width: 12px;

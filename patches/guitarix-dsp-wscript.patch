@@ -17,3 +17,43 @@
      bld.install_files(bld.env.GX_BUILDER_DIR, builder_files, chmod=0o644)
      if "RUN_DOXYGEN" in os.environ:
          # save source file list and include paths for use by doxygen
+--- a/trunk/src/faust/gx_outputlevel.dsp
++++ b/trunk/src/faust/gx_outputlevel.dsp
+@@ -4,2 +4,6 @@
+-gain = vslider(".amp.out_master[name:Level][tooltip:Overall Rack output Volume]", 0, -50, 4, 0.1) : ba.db2linear : smoothi(0.999);
++// -200 is the saved mute setting; the lowest nonzero slider tick is -180 dB.
++level = vslider(".amp.out_master[name:Level][tooltip:Overall Rack output Volume]", 0, -200, 4, 0.001);
++smoothed = (level : ba.db2linear) * (level > -200) : smoothi(0.999);
++// Fade to exact zero without cutting off any steady-state slider gain.
++gain = smoothed * (smoothed >= 1e-12);
+ process = *(gain), *(gain);
+--- a/trunk/src/faust-generated/gx_outputlevel.cc
++++ b/trunk/src/faust-generated/gx_outputlevel.cc
+@@ -74,10 +74,12 @@
+ void always_inline Dsp::compute(int count, FAUSTFLOAT *input0, FAUSTFLOAT *input1, FAUSTFLOAT *output0, FAUSTFLOAT *output1)
+ {
+-	double fSlow0 = 0.0010000000000000009 * std::pow(1e+01, 0.05 * double(fVslider0));
++	double fSlow0 = fVslider0 <= -200.0 ? 0.0
++		: 0.0010000000000000009 * std::pow(1e+01, 0.05 * double(fVslider0));
+-	for (int i0 = 0; i0 < count; i0 = i0 + 1) {
+-		fRec0[0] = fSlow0 + 0.999 * fRec0[1];
+-		output0[i0] = FAUSTFLOAT(double(input0[i0]) * fRec0[0]);
+-		output1[i0] = FAUSTFLOAT(double(input1[i0]) * fRec0[0]);
+-		fRec0[1] = fRec0[0];
+-	}
++	for (int i0 = 0; i0 < count; i0 = i0 + 1) {
++		fRec0[0] = fSlow0 + 0.999 * fRec0[1];
++		const double gain = fRec0[0] < 1e-12 ? 0.0 : fRec0[0];
++		output0[i0] = FAUSTFLOAT(double(input0[i0]) * gain);
++		output1[i0] = FAUSTFLOAT(double(input1[i0]) * gain);
++		fRec0[1] = fRec0[0];
++	}
+  }
+@@ -90,5 +92,5 @@
+ int Dsp::register_par(const ParamReg& reg)
+ {
+-	reg.registerFloatVar("amp.out_master",N_("Level"),"S",N_("Overall Rack output Volume"),&fVslider0, 0.0, -5e+01, 4.0, 0.1, 0);
+-	return 0;
++	reg.registerFloatVar("amp.out_master",N_("Level"),"S",N_("Overall Rack output Volume"),&fVslider0, 0.0, -2e+02, 4.0, 0.001, 0);
++	return 0;
+ }

@@ -13,10 +13,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <glibmm/init.h>
+#include <glib.h>
 #include <giomm/init.h>
 #include <glibmm/dispatcher.h>
 #include <glibmm/main.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -255,7 +257,8 @@ void send_error(const std::string& message) {
 void handle_command(const std::string& line, gx_engine::GxEngine& engine,
                      gx_preset::GxSettings& settings, std::string& bank,
                      std::string& preset, const std::function<void()>& mark_dirty,
-                     const std::function<void()>& flush_dirty) {
+                     const std::function<void()>& flush_dirty,
+                     const std::function<void(float)>& save_master) {
     const std::string type = string_field(line, "type");
     gx_engine::ParamMap& parameters = engine.get_param();
     if (type == "get_state") {
@@ -269,8 +272,11 @@ void handle_command(const std::string& line, gx_engine::GxEngine& engine,
             send_error("invalid master volume");
             return;
         }
-        parameters["amp.out_master"].getFloat().set(value);
-        mark_dirty();
+        auto& master = parameters["amp.out_master"].getFloat();
+        if (master.get_value() != static_cast<float>(value)) {
+            master.set(std::clamp(value, -200.0, 4.0));
+            save_master(master.get_value());
+        }
         return;
     }
     if (type == "set_preset") {
@@ -282,7 +288,10 @@ void handle_command(const std::string& line, gx_engine::GxEngine& engine,
             return;
         }
         flush_dirty();
+        auto& master = parameters["amp.out_master"].getFloat();
+        const float master_db = master.get_value();
         settings.load_preset(pf, requested_preset);
+        master.set(master_db);
         bank = requested_bank;
         preset = requested_preset;
         send_snapshot(engine, settings, bank, preset);
@@ -427,6 +436,19 @@ int main(int argc, char **argv) {
         }
     }
     settings.load_preset(startup_preset, preset);
+    const std::string config_dir = std::string(g_get_user_config_dir()) + "/guitar-rack";
+    const std::string master_file = config_dir + "/master-volume";
+    auto& master = engine.get_param()["amp.out_master"].getFloat();
+    gchar* saved_master = nullptr;
+    if (g_file_get_contents(master_file.c_str(), &saved_master, nullptr, nullptr)) {
+        gchar* end = nullptr;
+        const double stored = g_ascii_strtod(saved_master, &end);
+        if (end != saved_master && *end == '\0' && std::isfinite(stored)
+            && stored >= -200.0 && stored <= 4.0) {
+            master.set(stored);
+        }
+        g_free(saved_master);
+    }
 
     std::cerr << "guitar-rack-dsp: active, instance='" << instance
               << "' bank='" << bank << "' preset='" << preset << "'\n";
@@ -476,6 +498,23 @@ int main(int argc, char **argv) {
         }, 500);
     };
 
+    sigc::connection master_save_timer;
+    auto write_master = [&](float db) {
+        char value[G_ASCII_DTOSTR_BUF_SIZE];
+        g_ascii_dtostr(value, sizeof(value), db);
+        if (g_mkdir_with_parents(config_dir.c_str(), 0700) != 0
+            || !g_file_set_contents(master_file.c_str(), value, -1, nullptr)) {
+            send_error("could not save global master volume");
+        }
+    };
+    auto save_master = [&](float db) {
+        master_save_timer.disconnect();
+        master_save_timer = Glib::signal_timeout().connect([&, db]() {
+            write_master(db);
+            return false;
+        }, 150);
+    };
+
     std::mutex command_mutex;
     std::deque<std::string> commands;
     Glib::Dispatcher command_dispatcher;
@@ -487,7 +526,7 @@ int main(int argc, char **argv) {
         }
         for (const std::string& command : pending) {
             handle_command(command, engine, settings, bank, preset,
-                           mark_dirty, flush_dirty);
+                           mark_dirty, flush_dirty, save_master);
         }
     });
     std::thread([&]() {
@@ -516,6 +555,10 @@ int main(int argc, char **argv) {
     Glib::RefPtr<Glib::MainLoop> loop = Glib::MainLoop::create();
     jack.shutdown.connect(sigc::mem_fun(loop.operator->(), &Glib::MainLoop::quit));
     loop->run();
+    if (master_save_timer.connected()) {
+        master_save_timer.disconnect();
+        write_master(master.get_value());
+    }
     flush_dirty();
     return 0;
 }

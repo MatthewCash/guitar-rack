@@ -4,7 +4,12 @@ def with_values($values):
 .[3] as $source
 | ($source | with_values({
     "amp.out_master": -48,
+    "gain.gain": 0,
+    "gain.on_off": 1,
+    "gain.position": 99,
+    "gain.pp": "post",
     "mxrdis.on_off": 0,
+    "ui.gain": 1,
     "ui.mxrdis": 0
   })) as $electric
 | ($electric | with_values({
